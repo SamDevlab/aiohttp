@@ -749,3 +749,62 @@ async def test_truncated_compressed_body_fails_a_waiting_reader() -> None:
 
     with pytest.raises(ClientPayloadError):
         await asyncio.wait_for(reader, 1)
+
+
+async def test_parser_error_on_body_fails_waiting_reader() -> None:
+    """A reader parked on the body fails immediately on a later parser error.
+
+    With the C HTTP parser, a malformed chunk-size line arriving in a later
+    read than the headers raises TransferEncodingError from feed_data()
+    without setting an exception on the active payload stream.
+    """
+    from aiohttp.http_exceptions import TransferEncodingError
+    from aiohttp.streams import StreamReader
+
+    loop = asyncio.get_running_loop()
+    proto = ResponseHandler(loop=loop)
+    transport = mock.create_autospec(asyncio.Transport, spec_set=True, instance=True)
+    proto.connection_made(transport)
+
+    payload = StreamReader(proto, limit=2**16, loop=loop)
+    proto._payload = payload
+
+    parser = mock.Mock()
+    parser.feed_data.side_effect = TransferEncodingError("zz\r")
+    parser.feed_eof.return_value = None
+    proto._parser = parser
+
+    reader = asyncio.create_task(payload.read())
+    await asyncio.sleep(0)
+    assert not reader.done()
+
+    proto.data_received(b"zz\r\nhello\r\n")
+    proto.connection_lost(None)
+
+    with pytest.raises(TransferEncodingError):
+        await asyncio.wait_for(reader, 1)
+    transport.close.assert_called_once()
+
+
+async def test_parser_error_does_not_overwrite_existing_payload_exception() -> None:
+    """If the parser already set an exception on the payload, keep it."""
+    from aiohttp.http_exceptions import TransferEncodingError
+    from aiohttp.streams import StreamReader
+
+    loop = asyncio.get_running_loop()
+    proto = ResponseHandler(loop=loop)
+    proto.connection_made(
+        mock.create_autospec(asyncio.Transport, spec_set=True, instance=True)
+    )
+
+    payload = StreamReader(proto, limit=2**16, loop=loop)
+    existing = ClientPayloadError("already set")
+    payload.set_exception(existing)
+    proto._payload = payload
+
+    parser = mock.Mock()
+    parser.feed_data.side_effect = TransferEncodingError("zz\r")
+    proto._parser = parser
+
+    proto.data_received(b"zz\r\n")
+    assert payload.exception() is existing
