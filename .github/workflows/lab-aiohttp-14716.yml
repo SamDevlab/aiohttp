@@ -1,0 +1,66 @@
+name: Lab aiohttp #14716 Cython E2E validation
+on:
+  push:
+    branches: [lab/aiohttp-14716-ci]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cython-e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build Cython C HTTP parser and install editable
+        run: |
+          python -m pip install --upgrade pip cython setuptools wheel pytest pytest-mock pytest-asyncio pytest-timeout coverage multidict yarl frozenlist aiosignal aiohappyeyeballs propcache
+          make generate-llhttp cythonize-nodeps
+          pip install --no-build-isolation --no-deps -e .
+      - name: Verify C parser is active and run real E2E repro from #14716
+        run: |
+          python - <<'PY'
+          import asyncio, time, aiohttp
+
+          assert aiohttp.http_parser.HttpResponseParser.__module__ == "aiohttp._http_parser", (
+              f"Expected C parser, got {aiohttp.http_parser.HttpResponseParser.__module__}"
+          )
+          print("C PARSER ACTIVE:", aiohttp.http_parser.HttpResponseParser.__module__)
+
+          async def handle(reader, writer):
+              await reader.readuntil(b"\r\n\r\n")
+              writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n")
+              await writer.drain()
+              await asyncio.sleep(0.2)
+              writer.write(b"zz\r\nhello\r\n")
+              await writer.drain()
+              await asyncio.sleep(5)
+
+          async def main():
+              server = await asyncio.start_server(handle, "127.0.0.1", 0)
+              port = server.sockets[0].getsockname()[1]
+              async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as s:
+                  t = time.monotonic()
+                  try:
+                      async with s.get(f"http://127.0.0.1:{port}/") as r:
+                          await r.read()
+                      raise AssertionError("Expected error on invalid chunk-size line")
+                  except (aiohttp.http_exceptions.TransferEncodingError, aiohttp.ClientPayloadError) as e:
+                      dt = time.monotonic() - t
+                      print(f"E2E GREEN after {dt:.2f}s: {type(e).__name__}: {e!r}")
+                      assert dt < 2.0, f"Took too long ({dt:.2f}s)"
+              server.close()
+
+          asyncio.run(main())
+          PY
+      - name: Run test_client_proto.py with C parser
+        run: |
+          python -m pytest -o addopts="" --noconftest -o asyncio_mode=auto tests/test_client_proto.py -q
